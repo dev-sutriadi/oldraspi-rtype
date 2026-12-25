@@ -51,7 +51,6 @@ progress.graph = Speed of the last 60 sessions (WPM)
 progress.keys = Letters: red is still slow, green has reached the target
 progress.empty = No sessions yet. Start from the Lessons tab.
 status.stop = Esc back, Tab restart
-status.words = Words: English
 status.target = Target {0} WPM
 about = Ruztpi Typing {0} - learn touch typing. WPM = words (5 characters) per minute.
 reset.ask = Erase all progress? Press Y for yes, any other key to cancel.

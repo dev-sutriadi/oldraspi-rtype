@@ -1,6 +1,6 @@
 //! Everything inside the window. Drawing also records what can be clicked.
 
-use crate::core::{index, Mode, Progress, Session, Kind, LESSONS};
+use crate::core::{index, Lang, Mode, Progress, Session, Kind, LESSONS};
 use crate::font::Mono;
 use crate::{Cmd, TEXT};
 use ruztpi_text::fill;
@@ -154,8 +154,13 @@ impl View {
         self.hits.clear();
         c.fill(Rect::new(0, 0, c.w, c.h), FACE);
         for (i, (t, key, cmd)) in TABS.iter().enumerate() {
-            let r = Rect::new(8 + i as i32 * 138, 23, 134, 24);
+            let r = Rect::new(8 + i as i32 * 128, 23, 124, 24);
             self.button(c, r, TEXT.t(key), *t == tab, Click::Run(*cmd));
+        }
+        // The language of the exercises, always in reach.
+        for (i, (lang, name)) in [(Lang::Id, "ID"), (Lang::En, "EN")].into_iter().enumerate() {
+            let r = Rect::new(548 + i as i32 * 43, 23, 41, 24);
+            self.button(c, r, name, p.lang == lang, Click::Run(Cmd::Words(lang)));
         }
         match screen {
             Screen::Lessons { selected } => self.lessons(c, p, *selected),

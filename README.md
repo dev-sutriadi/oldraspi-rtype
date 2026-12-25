@@ -9,7 +9,7 @@ Bagian dari [Ruztpi OS](https://github.com/sutriadi/ruztpi-os).
 - **Tes kecepatan:** 15, 30, atau 60 detik, dengan grafik per detik dan huruf yang paling sering salah.
 - **Progres:** grafik 60 sesi terakhir dan peta huruf lambat atau cepat.
 - Papan ketik di layar berwarna per jari, petunjuk jari dan Shift (F2 untuk menyembunyikan).
-- Bahasa Indonesia atau Inggris, mengikuti `LANG`. Kata latihan bisa diganti di menu Opsi.
+- Latihan tersedia dalam **bahasa Indonesia dan Inggris**: tombol ID/EN di layar utama atau F7. Antarmuka mengikuti `LANG`.
 
 KPM = kata per menit, satu kata dihitung 5 huruf. Progres disimpan di `~/.local/share/rtype/progress.txt`.
 

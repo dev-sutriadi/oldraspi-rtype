@@ -51,7 +51,6 @@ progress.graph = Kecepatan 60 sesi terakhir (KPM)
 progress.keys = Huruf: merah masih lambat, hijau sudah mencapai target
 progress.empty = Belum ada sesi. Mulai dari tab Pelajaran.
 status.stop = Esc kembali, Tab ulangi
-status.words = Kata: Indonesia
 status.target = Target {0} KPM
 about = Ruztpi Typing {0} - belajar mengetik sepuluh jari. KPM = kata per menit (5 huruf).
 reset.ask = Hapus semua progres? Tekan Y untuk ya, tombol lain untuk batal.

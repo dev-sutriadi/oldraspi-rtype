@@ -71,7 +71,7 @@ static LAYOUT: Layout<Cmd> = Layout {
                 item(Cmd::StopOnError, "&Berhenti saat salah", "S&top on error", ""),
                 None,
                 item(Cmd::Words(Lang::Id), "Kata bahasa &Indonesia", "&Indonesian words", ""),
-                item(Cmd::Words(Lang::En), "Kata bahasa In&ggris", "&English words", ""),
+                item(Cmd::Words(Lang::En), "Kata bahasa In&ggris", "&English words", "F7"),
                 None,
                 item(Cmd::Target(20), "Target &20 KPM", "Target &20 WPM", ""),
                 item(Cmd::Target(35), "Target &35 KPM", "Target &35 WPM", ""),
@@ -86,7 +86,7 @@ static LAYOUT: Layout<Cmd> = Layout {
     icon: |_| &[],
     color: |_| None,
     hint: |_| "",
-    fields: &[120, 120],
+    fields: &[140, 110],
 };
 
 struct Flags<'a> {
@@ -242,6 +242,8 @@ impl App {
                 self.progress.stop_on_error = !self.progress.stop_on_error;
                 self.run(Cmd::Restart);
             }
+            // Choosing the language already in use leaves the running session alone.
+            Cmd::Words(l) if l == self.progress.lang => {}
             Cmd::Words(l) => {
                 self.progress.lang = l;
                 self.run(Cmd::Restart);
@@ -303,6 +305,10 @@ impl App {
             0xffc1 => return self.run(Cmd::Adaptive),
             0xffc2 => return self.run(Cmd::Test(60)),
             0xffc3 => return self.run(Cmd::Progress),
+            0xffc4 => {
+                let other = if self.progress.lang == Lang::Id { Lang::En } else { Lang::Id };
+                return self.run(Cmd::Words(other));
+            }
             0x71 if ctrl => return self.run(Cmd::Quit),
             _ => {}
         }
@@ -386,11 +392,12 @@ impl App {
         };
         let target = fill(TEXT.t("status.target"), &[&self.progress.target.to_string()]);
         let words = match self.progress.lang {
-            Lang::Id => "Indonesia",
-            Lang::En => "English",
+            Lang::Id => "Latihan: Indonesia",
+            Lang::En => "Latihan: English",
         };
+        let words = if ruztpi_text::lang() == "en" { words.replace("Latihan", "Practice") } else { words.to_string() };
         let flags = Flags { progress: &self.progress, screen: &self.screen };
-        self.chrome.draw(c, &mut self.view.fonts, &flags, &[hint, words, &target]);
+        self.chrome.draw(c, &mut self.view.fonts, &flags, &[hint, &words, &target]);
     }
 }
 
