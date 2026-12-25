@@ -7,6 +7,8 @@ Bagian dari [Ruztpi OS](https://github.com/sutriadi/ruztpi-os).
 - **Latihan pintar:** mulai dari 6 huruf tersering. Huruf baru terbuka bila semua huruf sudah mencapai target
   kecepatan, dan kata latihannya memuat huruf yang paling lambat.
 - **Tes kecepatan:** 15, 30, atau 60 detik, dengan grafik per detik dan huruf yang paling sering salah.
+- **Permainan Panen Kata:** ketik kata pada buah beri sebelum jatuh. Sepuluh rekor terbaik per bahasa
+  disimpan beserta nama pemain.
 - **Progres:** grafik 60 sesi terakhir dan peta huruf lambat atau cepat.
 - Papan ketik di layar berwarna per jari, petunjuk jari dan Shift (F2 untuk menyembunyikan).
 - Latihan tersedia dalam **bahasa Indonesia dan Inggris**: tombol ID/EN di layar utama atau F7. Antarmuka mengikuti `LANG`.

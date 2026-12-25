@@ -68,7 +68,8 @@ impl X {
             WindowClass::INPUT_OUTPUT,
             x11rb::COPY_FROM_PARENT,
             &CreateWindowAux::new().background_pixel(self.pixel(FACE)).event_mask(
-                EventMask::EXPOSURE
+                EventMask::FOCUS_CHANGE
+                    | EventMask::EXPOSURE
                     | EventMask::STRUCTURE_NOTIFY
                     | EventMask::KEY_PRESS
                     | EventMask::BUTTON_PRESS

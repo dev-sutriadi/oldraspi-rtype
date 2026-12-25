@@ -2,12 +2,14 @@
 
 mod core;
 mod font;
+mod game;
 mod ruztpi;
 mod view;
 mod words;
 mod x;
 
-use crate::core::{lesson_text, test_text, Lang, Mode, Progress, Rng, Session, LESSONS};
+use crate::core::{lesson_text, test_text, Lang, Mode, Progress, Rng, Score, Session, LESSONS};
+use crate::game::{Game, Phase, NAME_MAX, STEP};
 use ruztpi_text::{fill, Catalog};
 use ruztpi_ui::draw::{Canvas, Fonts, Rect};
 use ruztpi_ui::{Chrome, Hit, Layout, State};
@@ -30,6 +32,9 @@ pub enum Cmd {
     Adaptive,
     Test(u32),
     Progress,
+    Game,
+    Play,
+    Resume,
     Restart,
     Next,
     Back,
@@ -57,6 +62,7 @@ static LAYOUT: Layout<Cmd> = Layout {
                 item(Cmd::Test(15), "Tes &15 detik", "&15 second test", ""),
                 item(Cmd::Test(30), "Tes &30 detik", "&30 second test", ""),
                 item(Cmd::Test(60), "Tes &60 detik", "&60 second test", "F5"),
+                item(Cmd::Game, "Per&mainan", "&Game", "F8"),
                 item(Cmd::Progress, "P&rogres", "P&rogress", "F6"),
                 None,
                 item(Cmd::Restart, "&Ulangi", "&Restart", "Tab"),
@@ -97,7 +103,7 @@ struct Flags<'a> {
 impl State<Cmd> for Flags<'_> {
     fn enabled(&self, c: Cmd) -> bool {
         match c {
-            Cmd::Restart => matches!(self.screen, Screen::Typing(_) | Screen::Result(_)),
+            Cmd::Restart => matches!(self.screen, Screen::Typing(_) | Screen::Result(_) | Screen::Game(_)),
             _ => true,
         }
     }
@@ -135,6 +141,8 @@ struct App {
     /// A message shown over the window until the next key or click.
     notice: String,
     confirm_reset: bool,
+    /// Time of the last game step.
+    stepped: u64,
     quit: bool,
 }
 
@@ -152,6 +160,7 @@ impl App {
             start: Instant::now(),
             notice: String::new(),
             confirm_reset: false,
+            stepped: 0,
             quit: false,
         }
     }
@@ -190,6 +199,51 @@ impl App {
         self.screen = Screen::Typing(Session::new(mode, &text, stop));
     }
 
+    fn play(&mut self) {
+        self.tab = Tab::Game;
+        self.stepped = self.now();
+        self.screen = Screen::Game(Game::new(self.progress.lang));
+    }
+
+    /// Advances a running game by the time that has passed.
+    fn advance(&mut self) {
+        let now = self.now();
+        let Screen::Game(g) = &mut self.screen else { return };
+        if now.saturating_sub(self.stepped) < STEP {
+            return;
+        }
+        // A stalled machine slows the game down; it never jumps ahead.
+        self.stepped = now;
+        if g.step(&mut self.rng) && self.progress.qualifies(g.lang, g.score) {
+            g.phase = Phase::Naming;
+            g.name = self.progress.records.iter().max_by_key(|r| r.when).map(|r| r.name.clone()).unwrap_or_default();
+        }
+    }
+
+    /// Enters the finished game in the record table.
+    fn keep_record(&mut self) {
+        let when = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let Screen::Game(g) = &mut self.screen else { return };
+        if g.phase != Phase::Naming {
+            return;
+        }
+        let name = match g.name.trim() {
+            "" => TEXT.t("game.noname"),
+            n => n,
+        };
+        self.progress.record(Score {
+            lang: g.lang,
+            score: g.score,
+            level: g.level(),
+            wpm: g.wpm(),
+            accuracy: g.accuracy(),
+            when,
+            name: name.to_string(),
+        });
+        g.phase = Phase::Over;
+        self.save();
+    }
+
     fn lessons(&mut self) {
         let next = self.progress.stars.iter().position(|&s| s < 2).unwrap_or(0);
         self.tab = Tab::Lessons;
@@ -205,6 +259,9 @@ impl App {
     }
 
     fn back(&mut self) {
+        if matches!(self.screen, Screen::Game(_)) {
+            return self.run(Cmd::Game);
+        }
         match self.current_mode() {
             Some(Mode::Test(_)) => self.run(Cmd::Test(60)),
             _ => self.lessons(),
@@ -212,7 +269,22 @@ impl App {
     }
 
     fn run(&mut self, cmd: Cmd) {
+        // Leaving the name entry by any road still keeps the score.
+        if matches!(cmd, Cmd::Lessons | Cmd::Adaptive | Cmd::Test(_) | Cmd::Progress | Cmd::Game | Cmd::Play | Cmd::Restart | Cmd::Back | Cmd::Quit | Cmd::Words(_)) {
+            self.keep_record();
+        }
         match cmd {
+            Cmd::Game => {
+                self.tab = Tab::Game;
+                self.screen = Screen::GameMenu;
+            }
+            Cmd::Play => self.play(),
+            Cmd::Resume => {
+                if let Screen::Game(g) = &mut self.screen {
+                    g.phase = Phase::Playing;
+                    self.stepped = self.now();
+                }
+            }
             Cmd::Lessons => self.lessons(),
             Cmd::Adaptive => self.begin(Mode::Adaptive),
             // From the tab, or going back, the choice of length is shown first.
@@ -225,7 +297,9 @@ impl App {
                 self.screen = Screen::Progress;
             }
             Cmd::Restart => {
-                if let Some(m) = self.current_mode() {
+                if matches!(self.screen, Screen::Game(_)) {
+                    self.play();
+                } else if let Some(m) = self.current_mode() {
                     self.begin(m);
                 }
             }
@@ -246,7 +320,11 @@ impl App {
             Cmd::Words(l) if l == self.progress.lang => {}
             Cmd::Words(l) => {
                 self.progress.lang = l;
-                self.run(Cmd::Restart);
+                if matches!(self.screen, Screen::Game(_)) {
+                    self.run(Cmd::Game);
+                } else {
+                    self.run(Cmd::Restart);
+                }
             }
             Cmd::Target(t) => self.progress.target = t,
             Cmd::Reset => {
@@ -305,6 +383,7 @@ impl App {
             0xffc1 => return self.run(Cmd::Adaptive),
             0xffc2 => return self.run(Cmd::Test(60)),
             0xffc3 => return self.run(Cmd::Progress),
+            0xffc5 => return self.run(Cmd::Game),
             0xffc4 => {
                 let other = if self.progress.lang == Lang::Id { Lang::En } else { Lang::Id };
                 return self.run(Cmd::Words(other));
@@ -364,6 +443,27 @@ impl App {
                 0xff1b => self.lessons(),
                 _ => {}
             },
+            Screen::GameMenu => match sym {
+                0xff0d | 0x20 => self.play(),
+                0xff09 => self.run(Cmd::Progress),
+                0xff1b => self.lessons(),
+                _ => {}
+            },
+            Screen::Game(g) => match (g.phase, sym) {
+                (Phase::Playing, 0xff1b) => g.pause(),
+                (Phase::Playing, 0xff08) => g.release(),
+                (Phase::Playing, 0x20..=0x7e) => g.key(sym as u8 as char),
+                (Phase::Playing | Phase::Paused | Phase::Over, 0xff09) => self.play(),
+                (Phase::Paused, 0xff0d) => self.run(Cmd::Resume),
+                (Phase::Paused | Phase::Over, 0xff1b) => self.back(),
+                (Phase::Over, 0xff0d) => self.play(),
+                (Phase::Naming, 0xff0d | 0xff1b) => self.keep_record(),
+                (Phase::Naming, 0xff08) => {
+                    g.name.pop();
+                }
+                (Phase::Naming, 0x20..=0x7e) if g.name.len() < NAME_MAX => g.name.push(sym as u8 as char),
+                _ => {}
+            },
             Screen::Progress => {
                 if matches!(sym, 0xff09 | 0xff1b) {
                     self.lessons();
@@ -388,6 +488,7 @@ impl App {
         self.view.draw(c, &self.screen, self.tab, &self.progress, now, &self.notice);
         let hint = match self.screen {
             Screen::Typing(_) | Screen::Result(_) => TEXT.t("status.stop"),
+            Screen::Game(_) => TEXT.t("status.game"),
             _ => "",
         };
         let target = fill(TEXT.t("status.target"), &[&self.progress.target.to_string()]);
@@ -445,6 +546,29 @@ impl Keys {
     }
 }
 
+/// Runs of rows that differ, so two small changes far apart do not send all that lies between.
+fn changed_bands(new: &Canvas, old: &Canvas) -> Vec<Rect> {
+    let w = new.w as usize;
+    let mut out: Vec<Rect> = Vec::new();
+    for (y, (a, b)) in new.px.chunks(w).zip(old.px.chunks(w)).enumerate() {
+        if a == b {
+            continue;
+        }
+        let x0 = a.iter().zip(b).position(|(a, b)| a != b).unwrap_or(0) as i32;
+        let x1 = w as i32 - a.iter().zip(b).rev().position(|(a, b)| a != b).unwrap_or(0) as i32;
+        let y = y as i32;
+        match out.last_mut() {
+            Some(r) if r.y + r.h == y => {
+                let right = (r.x + r.w).max(x1);
+                r.x = r.x.min(x0);
+                (r.w, r.h) = (right - r.x, r.h + 1);
+            }
+            _ => out.push(Rect::new(x0, y, x1 - x0, 1)),
+        }
+    }
+    out
+}
+
 /// Sleeps until the server has something to say, or for `ms` milliseconds.
 fn wait(x: &X, ms: i32) {
     let mut fd = libc::pollfd { fd: x.conn.stream().as_raw_fd(), events: libc::POLLIN, revents: 0 };
@@ -463,23 +587,35 @@ fn run() -> Res<()> {
     let whole = Rect::new(0, 0, W, H);
     while !app.quit {
         app.draw(&mut canvas);
-        let changed = shown.as_ref().map_or(Some(whole), |old| canvas.changed(old));
-        if let Some(r) = changed {
-            x.put(win, &canvas, r)?;
+        let changed = shown.as_ref().map_or_else(|| vec![whole], |old| changed_bands(&canvas, old));
+        if !changed.is_empty() {
+            for r in changed {
+                x.put(win, &canvas, r)?;
+            }
             shown = Some(canvas.clone());
         }
         x.conn.flush()?;
         let mut event = x.conn.poll_for_event()?;
         if event.is_none() {
             // Only a running session needs the clock.
-            let running = matches!(&app.screen, Screen::Typing(s) if s.started.is_some());
-            wait(&x, if running { 250 } else { -1 });
+            let pause = match &app.screen {
+                Screen::Typing(s) if s.started.is_some() => 250,
+                Screen::Game(g) if g.phase == Phase::Playing => STEP.saturating_sub(app.now() - app.stepped) as i32,
+                _ => -1,
+            };
+            wait(&x, pause);
             event = x.conn.poll_for_event()?;
         }
         while let Some(ev) = event {
             match ev {
                 Event::Expose(e) if e.count == 0 => shown = None,
                 Event::MappingNotify(e) if e.request != Mapping::POINTER => keys = Keys::load(&x)?,
+                // A game waits while another window or a menu has the attention.
+                Event::FocusOut(_) => {
+                    if let Screen::Game(g) = &mut app.screen {
+                        g.pause();
+                    }
+                }
                 Event::ClientMessage(e) if e.data.as_data32()[0] == x.a.WM_DELETE_WINDOW => app.quit = true,
                 Event::KeyPress(e) => {
                     let has = |m: KeyButMask| u16::from(e.state) & u16::from(m) != 0;
@@ -518,7 +654,15 @@ fn run() -> Res<()> {
             s.tick(now);
         }
         app.finish_if_over();
+        if app.chrome.open.is_some() {
+            if let Screen::Game(g) = &mut app.screen {
+                g.pause();
+            }
+        }
+        app.advance();
     }
+    // Closing the window while naming a record still keeps it.
+    app.keep_record();
     Ok(())
 }
 

@@ -2,6 +2,7 @@
 
 use crate::core::{index, Lang, Mode, Progress, Session, Kind, LESSONS};
 use crate::font::Mono;
+use crate::game::{self, Game, Phase, FIELD_H, FIELD_W};
 use crate::{Cmd, TEXT};
 use ruztpi_text::fill;
 use ruztpi_ui::draw::{button, Canvas, Fonts, Rect, DARK, FACE, HILITE, LIGHT, SHADOW};
@@ -20,13 +21,15 @@ pub enum Tab {
     Lessons,
     Adaptive,
     Test,
+    Game,
     Progress,
 }
 
-pub const TABS: [(Tab, &str, Cmd); 4] = [
+pub const TABS: [(Tab, &str, Cmd); 5] = [
     (Tab::Lessons, "tab.lessons", Cmd::Lessons),
     (Tab::Adaptive, "tab.adaptive", Cmd::Adaptive),
     (Tab::Test, "tab.test", Cmd::Test(60)),
+    (Tab::Game, "tab.game", Cmd::Game),
     (Tab::Progress, "tab.progress", Cmd::Progress),
 ];
 
@@ -40,6 +43,8 @@ pub enum Screen {
     Typing(Session),
     Result(Finished),
     TestMenu { selected: usize },
+    GameMenu,
+    Game(Game),
     Progress,
 }
 
@@ -105,6 +110,23 @@ fn heat(confidence: f32) -> u32 {
     (r as u32) << 16 | (g as u32) << 8 | 0x70
 }
 
+/// A small raspberry: a cluster of drupelets under two leaves.
+fn berry(c: &mut Canvas, x: i32, y: i32) {
+    let mut dot = |cx: i32, cy: i32, r: i32, color: u32| {
+        for dy in -r..=r {
+            let half = ((r * r - dy * dy) as f32).sqrt() as i32;
+            c.fill(Rect::new(cx - half, cy + dy, half * 2 + 1, 1), color);
+        }
+    };
+    dot(x - 3, y - 7, 3, 0x3f8f3a);
+    dot(x + 3, y - 7, 3, 0x3f8f3a);
+    for (dx, dy) in [(-4, -2), (4, -2), (0, -3), (-2, 3), (2, 3), (0, 7), (0, 1)] {
+        dot(x + dx, y + dy, 4, 0x5a1030);
+        dot(x + dx, y + dy, 3, BERRY);
+        dot(x + dx - 1, y + dy - 1, 1, 0xec5a80);
+    }
+}
+
 /// A line chart from zero with the largest value written above it.
 fn chart(c: &mut Canvas, f: &mut Fonts, r: Rect, values: &[f32], target: Option<f32>) {
     c.field(r, LIGHT);
@@ -154,7 +176,7 @@ impl View {
         self.hits.clear();
         c.fill(Rect::new(0, 0, c.w, c.h), FACE);
         for (i, (t, key, cmd)) in TABS.iter().enumerate() {
-            let r = Rect::new(8 + i as i32 * 128, 23, 124, 24);
+            let r = Rect::new(8 + i as i32 * 107, 23, 104, 24);
             self.button(c, r, TEXT.t(key), *t == tab, Click::Run(*cmd));
         }
         // The language of the exercises, always in reach.
@@ -168,6 +190,8 @@ impl View {
             Screen::Result(r) => self.result(c, r, p),
             Screen::TestMenu { selected } => self.test_menu(c, p, *selected),
             Screen::Progress => self.progress(c, p),
+            Screen::GameMenu => self.game_menu(c, p),
+            Screen::Game(g) => self.game(c, g, p),
         }
         if !notice.is_empty() {
             let r = Rect::new(40, 200, W - 80, 44);
@@ -463,6 +487,116 @@ impl View {
                 let text = format!("{}: {best:.0} {}", TEXT.t("stat.best"), TEXT.t("stat.wpm"));
                 centered(c, &mut self.fonts, r, r.y + 48, &text, DARK);
             }
+        }
+    }
+
+    fn game_menu(&mut self, c: &mut Canvas, p: &Progress) {
+        let f = &mut self.fonts;
+        centered(c, f, Rect::new(0, 0, W, 0), 58, TEXT.t("game.title"), HILITE);
+        centered(c, f, Rect::new(0, 0, W, 0), 78, TEXT.t("game.how"), DARK);
+        self.records(c, p, p.lang, 100);
+        self.button(c, Rect::new(220, 380, 200, 32), TEXT.t("game.start"), false, Click::Run(Cmd::Play));
+    }
+
+    /// The ten best games of a language.
+    fn records(&mut self, c: &mut Canvas, p: &Progress, lang: Lang, y: i32) {
+        let f = &mut self.fonts;
+        let r = Rect::new(40, y, W - 80, 268);
+        c.field(r, LIGHT);
+        const COLUMNS: [(i32, &str); 6] =
+            [(12, "game.rank"), (60, "game.name"), (220, "game.score"), (300, "game.level"), (380, "stat.wpm"), (450, "stat.acc")];
+        for (x, key) in COLUMNS {
+            f.text(c, r.x + x, r.y + 8, TEXT.t(key), SHADOW);
+        }
+        for (i, s) in p.top(lang).enumerate() {
+            let y = r.y + 34 + i as i32 * 23;
+            let cells = [
+                format!("{}.", i + 1),
+                f.fit(&s.name, 150),
+                s.score.to_string(),
+                s.level.to_string(),
+                format!("{:.0}", s.wpm),
+                format!("{:.0}%", s.accuracy),
+            ];
+            for ((x, _), text) in COLUMNS.iter().zip(cells) {
+                f.text(c, r.x + x, y, &text, DARK);
+            }
+        }
+        if p.top(lang).next().is_none() {
+            centered(c, f, r, r.y + 120, TEXT.t("game.empty"), DARK);
+        }
+    }
+
+    fn game(&mut self, c: &mut Canvas, g: &Game, p: &Progress) {
+        if g.phase == Phase::Over {
+            centered(c, &mut self.fonts, Rect::new(0, 0, W, 0), 58, TEXT.t("game.over"), BERRY);
+            let line = format!(
+                "{}: {}    {}: {}    {}: {:.0}    {}: {:.0}%",
+                TEXT.t("game.score"),
+                g.score,
+                TEXT.t("game.level"),
+                g.level(),
+                TEXT.t("stat.wpm"),
+                g.wpm(),
+                TEXT.t("stat.acc"),
+                g.accuracy()
+            );
+            centered(c, &mut self.fonts, Rect::new(0, 0, W, 0), 78, &line, DARK);
+            self.records(c, p, g.lang, 100);
+            self.button(c, Rect::new(150, 380, 160, 28), TEXT.t("result.again"), false, Click::Run(Cmd::Play));
+            self.button(c, Rect::new(330, 380, 160, 28), TEXT.t("result.back"), false, Click::Run(Cmd::Back));
+            return;
+        }
+        let hearts: String = (0..game::LIVES).map(|i| if i < g.lives { '\u{2665}' } else { '\u{2661}' }).collect();
+        let f = &mut self.fonts;
+        let line = format!(
+            "{}: {}      {}: {}      {}: {hearts}",
+            TEXT.t("game.score"),
+            g.score,
+            TEXT.t("game.level"),
+            g.level(),
+            TEXT.t("game.lives")
+        );
+        f.text(c, 12, 56, &line, DARK);
+        if g.combo > 1 {
+            let text = format!("{} \u{d7}{}", TEXT.t("game.combo"), g.combo);
+            let x = W - 12 - f.width(&text);
+            f.text(c, x, 56, &text, BERRY);
+        }
+        let field = Rect::new(8, 76, FIELD_W + 4, FIELD_H + 36);
+        c.field(field, LIGHT);
+        // The basket line: a berry that reaches it is lost.
+        c.fill(Rect::new(field.x + 2, field.y + FIELD_H + 8, field.w - 4, 2), BERRY);
+        for (i, b) in g.berries.iter().enumerate() {
+            let (x, y) = (field.x + 2 + b.x, field.y + 6 + b.y as i32);
+            let done = g.target.filter(|t| t.0 == i).map(|t| t.1);
+            berry(c, x + 10, y + 10);
+            let width = self.mono.width(18, b.word);
+            if let Some(done) = done {
+                c.fill(Rect::new(x + 22, y, width + 6, 23), 0xfff0b0);
+                self.mono.text(c, x + 25, y, 18, b.word, DARK);
+                self.mono.text(c, x + 25, y, 18, &b.word[..done], HILITE);
+                c.fill(Rect::new(x + 25, y + 21, self.mono.width(18, &b.word[..done]), 2), HILITE);
+            } else {
+                self.mono.text(c, x + 25, y, 18, b.word, DARK);
+            }
+        }
+        if g.phase == Phase::Playing {
+            centered(c, &mut self.fonts, Rect::new(0, 0, W, 0), 398, TEXT.t("game.keys"), SHADOW);
+            return;
+        }
+        let r = Rect::new(150, 170, 340, 100);
+        c.fill(r, FACE);
+        c.raised(r);
+        if g.phase == Phase::Paused {
+            centered(c, &mut self.fonts, r, r.y + 24, TEXT.t("game.paused"), DARK);
+            self.button(c, Rect::new(r.x + 90, r.y + 58, 160, 28), TEXT.t("game.resume"), false, Click::Run(Cmd::Resume));
+        } else {
+            centered(c, &mut self.fonts, r, r.y + 12, TEXT.t("game.record"), BERRY);
+            let entry = Rect::new(r.x + 60, r.y + 36, 220, 28);
+            c.field(entry, LIGHT);
+            self.mono.text(c, entry.x + 8, entry.y + 4, 16, &format!("{}_", g.name), DARK);
+            centered(c, &mut self.fonts, r, r.y + 74, TEXT.t("game.enter"), DARK);
         }
     }
 

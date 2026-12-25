@@ -22,7 +22,7 @@ pub enum Lang {
 }
 
 impl Lang {
-    fn words(self) -> impl Iterator<Item = &'static str> {
+    pub fn words(self) -> impl Iterator<Item = &'static str> {
         match self {
             Lang::Id => words::ID,
             Lang::En => words::EN,
@@ -276,8 +276,25 @@ impl Mode {
     }
 }
 
+/// A game worth remembering.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Score {
+    pub lang: Lang,
+    pub score: u32,
+    pub level: u32,
+    pub wpm: f32,
+    pub accuracy: f32,
+    /// Seconds since 1970.
+    pub when: u64,
+    pub name: String,
+}
+
+pub const TOP: usize = 10;
+
 #[derive(Clone, PartialEq, Debug)]
 pub struct Progress {
+    /// Best game scores of both languages, highest first.
+    pub records: Vec<Score>,
     pub stars: [u8; LESSONS.len()],
     pub keys: [KeyStat; 26],
     pub history: Vec<Record>,
@@ -292,6 +309,7 @@ const HISTORY: usize = 200;
 impl Progress {
     pub fn new(lang: Lang) -> Self {
         Progress {
+            records: Vec::new(),
             stars: [0; LESSONS.len()],
             keys: [KeyStat::default(); 26],
             history: Vec::new(),
@@ -369,6 +387,28 @@ impl Progress {
         self.history.iter().filter(|r| r.mode == mode).map(|r| r.wpm).max_by(f32::total_cmp)
     }
 
+    /// The record table of one language.
+    pub fn top(&self, lang: Lang) -> impl Iterator<Item = &Score> {
+        self.records.iter().filter(move |r| r.lang == lang)
+    }
+
+    /// Whether a score would enter the table.
+    pub fn qualifies(&self, lang: Lang, score: u32) -> bool {
+        score > 0 && (self.top(lang).count() < TOP || self.top(lang).any(|r| score > r.score))
+    }
+
+    /// Puts a score in its place; among equals the older one stays ahead.
+    pub fn record(&mut self, new: Score) {
+        let lang = new.lang;
+        let at = self.records.iter().position(|r| new.score > r.score).unwrap_or(self.records.len());
+        self.records.insert(at, new);
+        let mut n = 0;
+        self.records.retain(|r| {
+            n += usize::from(r.lang == lang);
+            r.lang != lang || n <= TOP
+        });
+    }
+
     pub fn save_text(&self) -> String {
         let mut s = format!(
             "target {}\nlang {}\nkeyboard {}\nstop {}\n",
@@ -386,6 +426,11 @@ impl Progress {
         }
         for r in &self.history {
             let _ = writeln!(s, "run {} {} {} {}", r.when, r.mode.code(), r.wpm, r.accuracy);
+        }
+        for r in &self.records {
+            let lang = if r.lang == Lang::Id { "id" } else { "en" };
+            // The name comes last because it may hold spaces.
+            let _ = writeln!(s, "score {lang} {} {} {} {} {} {}", r.score, r.level, r.wpm, r.accuracy, r.when, r.name);
         }
         s
     }
@@ -412,6 +457,17 @@ impl Progress {
                     let i = x.chars().next().and_then(index);
                     if let (Some(i), Some(ms), Some(best), Some(hits), Some(misses)) = (i, num(1), num(2), num(3), num(4)) {
                         p.keys[i] = KeyStat { ms, best, hits: hits as u32, misses: misses as u32 };
+                    }
+                }
+                (Some("score"), Some(&x)) => {
+                    let lang = if x == "en" { Lang::En } else { Lang::Id };
+                    let when = v.get(5).and_then(|w| w.parse().ok());
+                    if let (Some(score), Some(level), Some(wpm), Some(accuracy), Some(when)) =
+                        (num(1), num(2), num(3), num(4), when)
+                    {
+                        let name = v.get(6..).unwrap_or_default().join(" ");
+                        let name = name.chars().take(crate::game::NAME_MAX).collect();
+                        p.record(Score { lang, score: score as u32, level: level as u32, wpm, accuracy, when, name });
                     }
                 }
                 (Some("run"), Some(x)) => {
@@ -711,6 +767,20 @@ mod tests {
         p.keyboard = false;
         assert_eq!(Progress::load_text(&p.save_text(), Lang::En), p);
         assert_eq!(Progress::load_text("key ? 1\nrun x\nstars 9", Lang::Id).stars[0], 5);
+    }
+
+    #[test]
+    fn keeps_ten_records_per_language() {
+        let mut p = Progress::new(Lang::Id);
+        let score = |lang, score| Score { lang, score, level: 1, wpm: 20.0, accuracy: 90.0, when: 7, name: "Ana B".into() };
+        for n in 1..=12 {
+            p.record(score(Lang::Id, n));
+        }
+        p.record(score(Lang::En, 1));
+        assert_eq!(p.top(Lang::Id).map(|r| r.score).collect::<Vec<_>>(), (3..=12).rev().collect::<Vec<_>>());
+        assert_eq!(p.top(Lang::En).count(), 1);
+        assert!(p.qualifies(Lang::Id, 4) && !p.qualifies(Lang::Id, 3) && !p.qualifies(Lang::En, 0));
+        assert_eq!(Progress::load_text(&p.save_text(), Lang::En).records, p.records);
     }
 
     #[test]
