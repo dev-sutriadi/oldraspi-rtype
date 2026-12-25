@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Ruztpi Typing
+Comment=Belajar mengetik sepuluh jari
+Comment[en]=Learn touch typing
+Exec=rtype
+Icon=ruztpi-typing
+Terminal=false
+Categories=Education;

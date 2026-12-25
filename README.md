@@ -1,0 +1,24 @@
+# Ruztpi Typing (`rtype`)
+
+Aplikasi belajar mengetik sepuluh jari untuk Raspberry Pi 1 / Zero (ARMv6, Alpine, X11).
+Bagian dari [Ruztpi OS](https://github.com/sutriadi/ruztpi-os).
+
+- **Pelajaran:** 20 tahap dari F dan J sampai kalimat, dengan 1 sampai 5 bintang. Akurasi dinilai lebih dulu.
+- **Latihan pintar:** mulai dari 6 huruf tersering. Huruf baru terbuka bila semua huruf sudah mencapai target
+  kecepatan, dan kata latihannya memuat huruf yang paling lambat.
+- **Tes kecepatan:** 15, 30, atau 60 detik, dengan grafik per detik dan huruf yang paling sering salah.
+- **Progres:** grafik 60 sesi terakhir dan peta huruf lambat atau cepat.
+- Papan ketik di layar berwarna per jari, petunjuk jari dan Shift (F2 untuk menyembunyikan).
+- Bahasa Indonesia atau Inggris, mengikuti `LANG`. Kata latihan bisa diganti di menu Opsi.
+
+KPM = kata per menit, satu kata dihitung 5 huruf. Progres disimpan di `~/.local/share/rtype/progress.txt`.
+
+## Membangun
+
+```sh
+cargo test
+rustup target add arm-unknown-linux-musleabihf
+sh armv6/build-armv6-musl.sh
+```
+
+Butuh `font-dejavu` saat dijalankan. Untuk Pi 1, tata letak yang didukung adalah US QWERTY.
