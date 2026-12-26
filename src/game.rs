@@ -23,8 +23,6 @@ pub struct Berry {
 pub enum Phase {
     Playing,
     Paused,
-    /// The score made the table and waits for a name.
-    Naming,
     Over,
 }
 
@@ -38,7 +36,8 @@ pub struct Game {
     pub lives: u8,
     pub caught: u32,
     pub combo: u32,
-    pub name: String,
+    /// Set when the finished game beat everyone.
+    pub best: bool,
     hits: u32,
     misses: u32,
     /// Time played, without pauses, in milliseconds.
@@ -57,7 +56,7 @@ impl Game {
             lives: LIVES,
             caught: 0,
             combo: 0,
-            name: String::new(),
+            best: false,
             hits: 0,
             misses: 0,
             played: 0,

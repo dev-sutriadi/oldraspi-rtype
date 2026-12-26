@@ -1,8 +1,9 @@
 //! Everything inside the window. Drawing also records what can be clicked.
 
-use crate::core::{index, Lang, Mode, Progress, Session, Kind, LESSONS};
+use crate::core::{index, Lang, Mode, Progress, Session, Kind, LESSONS, TOP};
 use crate::font::Mono;
 use crate::game::{self, Game, Phase, FIELD_H, FIELD_W};
+use crate::profiles::Profile;
 use crate::{Cmd, TEXT};
 use ruztpi_text::fill;
 use ruztpi_ui::draw::{button, Canvas, Fonts, Rect, DARK, FACE, HILITE, LIGHT, SHADOW};
@@ -43,9 +44,32 @@ pub enum Screen {
     Typing(Session),
     Result(Finished),
     TestMenu { selected: usize },
+    Profiles(Chooser),
     GameMenu,
     Game(Game),
-    Progress,
+    Progress { compare: bool },
+}
+
+/// The screen that asks who is going to practise.
+pub struct Chooser {
+    pub selected: usize,
+    /// A name being typed.
+    pub entry: Option<Entry>,
+    pub deleting: bool,
+}
+
+#[derive(Default)]
+pub struct Entry {
+    /// The profile being renamed; none when a new one is made.
+    pub rename: Option<usize>,
+    pub text: String,
+    pub error: &'static str,
+}
+
+/// Everyone with a profile, and who is at the keyboard.
+pub struct People<'a> {
+    pub list: &'a [Profile],
+    pub user: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -172,15 +196,17 @@ impl View {
         self.hits.push((r, click));
     }
 
-    pub fn draw(&mut self, c: &mut Canvas, screen: &Screen, tab: Tab, p: &Progress, now: u64, notice: &str) {
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw(&mut self, c: &mut Canvas, screen: &Screen, tab: Tab, p: &Progress, people: &People, now: u64, notice: &str) {
         self.hits.clear();
         c.fill(Rect::new(0, 0, c.w, c.h), FACE);
-        for (i, (t, key, cmd)) in TABS.iter().enumerate() {
+        let choosing = matches!(screen, Screen::Profiles(_));
+        for (i, (t, key, cmd)) in TABS.iter().enumerate().filter(|_| !choosing) {
             let r = Rect::new(8 + i as i32 * 107, 23, 104, 24);
             self.button(c, r, TEXT.t(key), *t == tab, Click::Run(*cmd));
         }
         // The language of the exercises, always in reach.
-        for (i, (lang, name)) in [(Lang::Id, "ID"), (Lang::En, "EN")].into_iter().enumerate() {
+        for (i, (lang, name)) in [(Lang::Id, "ID"), (Lang::En, "EN")].into_iter().enumerate().filter(|_| !choosing) {
             let r = Rect::new(548 + i as i32 * 43, 23, 41, 24);
             self.button(c, r, name, p.lang == lang, Click::Run(Cmd::Words(lang)));
         }
@@ -189,9 +215,20 @@ impl View {
             Screen::Typing(s) => self.typing(c, s, p, now),
             Screen::Result(r) => self.result(c, r, p),
             Screen::TestMenu { selected } => self.test_menu(c, p, *selected),
-            Screen::Progress => self.progress(c, p),
-            Screen::GameMenu => self.game_menu(c, p),
-            Screen::Game(g) => self.game(c, g, p),
+            Screen::Profiles(chooser) => self.profiles(c, chooser, people),
+            Screen::Progress { compare } => {
+                if *compare {
+                    self.compare(c, p, people);
+                } else {
+                    self.progress(c, p);
+                }
+                for (i, (key, on)) in [("progress.mine", false), ("progress.compare", true)].iter().enumerate() {
+                    let r = Rect::new(424 + i as i32 * 106, 53, 102, 22);
+                    self.button(c, r, TEXT.t(key), *compare == *on, Click::Run(Cmd::Compare(*on)));
+                }
+            }
+            Screen::GameMenu => self.game_menu(c, p, people),
+            Screen::Game(g) => self.game(c, g, people),
         }
         if !notice.is_empty() {
             let r = Rect::new(40, 200, W - 80, 44);
@@ -490,16 +527,16 @@ impl View {
         }
     }
 
-    fn game_menu(&mut self, c: &mut Canvas, p: &Progress) {
+    fn game_menu(&mut self, c: &mut Canvas, p: &Progress, people: &People) {
         let f = &mut self.fonts;
         centered(c, f, Rect::new(0, 0, W, 0), 58, TEXT.t("game.title"), HILITE);
         centered(c, f, Rect::new(0, 0, W, 0), 78, TEXT.t("game.how"), DARK);
-        self.records(c, p, p.lang, 100);
+        self.records(c, people, p.lang, 100);
         self.button(c, Rect::new(220, 380, 200, 32), TEXT.t("game.start"), false, Click::Run(Cmd::Play));
     }
 
     /// The ten best games of a language.
-    fn records(&mut self, c: &mut Canvas, p: &Progress, lang: Lang, y: i32) {
+    fn records(&mut self, c: &mut Canvas, people: &People, lang: Lang, y: i32) {
         let f = &mut self.fonts;
         let r = Rect::new(40, y, W - 80, 268);
         c.field(r, LIGHT);
@@ -508,7 +545,10 @@ impl View {
         for (x, key) in COLUMNS {
             f.text(c, r.x + x, r.y + 8, TEXT.t(key), SHADOW);
         }
-        for (i, s) in p.top(lang).enumerate() {
+        let mut board: Vec<_> = people.list.iter().flat_map(|p| p.progress.top(lang)).collect();
+        board.sort_by(|a, b| b.score.cmp(&a.score).then(a.when.cmp(&b.when)));
+        board.truncate(TOP);
+        for (i, s) in board.iter().enumerate() {
             let y = r.y + 34 + i as i32 * 23;
             let cells = [
                 format!("{}.", i + 1),
@@ -522,14 +562,14 @@ impl View {
                 f.text(c, r.x + x, y, &text, DARK);
             }
         }
-        if p.top(lang).next().is_none() {
+        if board.is_empty() {
             centered(c, f, r, r.y + 120, TEXT.t("game.empty"), DARK);
         }
     }
 
-    fn game(&mut self, c: &mut Canvas, g: &Game, p: &Progress) {
+    fn game(&mut self, c: &mut Canvas, g: &Game, people: &People) {
         if g.phase == Phase::Over {
-            centered(c, &mut self.fonts, Rect::new(0, 0, W, 0), 58, TEXT.t("game.over"), BERRY);
+            centered(c, &mut self.fonts, Rect::new(0, 0, W, 0), 58, TEXT.t(if g.best { "game.record" } else { "game.over" }), BERRY);
             let line = format!(
                 "{}: {}    {}: {}    {}: {:.0}    {}: {:.0}%",
                 TEXT.t("game.score"),
@@ -542,7 +582,7 @@ impl View {
                 g.accuracy()
             );
             centered(c, &mut self.fonts, Rect::new(0, 0, W, 0), 78, &line, DARK);
-            self.records(c, p, g.lang, 100);
+            self.records(c, people, g.lang, 100);
             self.button(c, Rect::new(150, 380, 160, 28), TEXT.t("result.again"), false, Click::Run(Cmd::Play));
             self.button(c, Rect::new(330, 380, 160, 28), TEXT.t("result.back"), false, Click::Run(Cmd::Back));
             return;
@@ -588,15 +628,121 @@ impl View {
         let r = Rect::new(150, 170, 340, 100);
         c.fill(r, FACE);
         c.raised(r);
-        if g.phase == Phase::Paused {
-            centered(c, &mut self.fonts, r, r.y + 24, TEXT.t("game.paused"), DARK);
-            self.button(c, Rect::new(r.x + 90, r.y + 58, 160, 28), TEXT.t("game.resume"), false, Click::Run(Cmd::Resume));
-        } else {
-            centered(c, &mut self.fonts, r, r.y + 12, TEXT.t("game.record"), BERRY);
-            let entry = Rect::new(r.x + 60, r.y + 36, 220, 28);
-            c.field(entry, LIGHT);
-            self.mono.text(c, entry.x + 8, entry.y + 4, 16, &format!("{}_", g.name), DARK);
-            centered(c, &mut self.fonts, r, r.y + 74, TEXT.t("game.enter"), DARK);
+        centered(c, &mut self.fonts, r, r.y + 24, TEXT.t("game.paused"), DARK);
+        self.button(c, Rect::new(r.x + 90, r.y + 58, 160, 28), TEXT.t("game.resume"), false, Click::Run(Cmd::Resume));
+    }
+
+    fn profiles(&mut self, c: &mut Canvas, chooser: &Chooser, people: &People) {
+        let whole = Rect::new(0, 0, W, 0);
+        centered(c, &mut self.fonts, whole, 40, TEXT.t("profile.title"), HILITE);
+        for (i, who) in people.list.iter().enumerate() {
+            let r = Rect::new(100, 68 + i as i32 * 34, 440, 30);
+            let on = i == chooser.selected;
+            c.fill(r, if on { HILITE } else { FACE });
+            c.raised(r);
+            let ink = if on { LIGHT } else { DARK };
+            let f = &mut self.fonts;
+            f.text(c, r.x + 14, r.y + 8, &who.name, ink);
+            let stars: u32 = who.progress.stars.iter().map(|&s| u32::from(s)).sum();
+            let summary = format!("\u{2605} {stars}/{}", LESSONS.len() * 5);
+            let x = r.x + r.w - 14 - f.width(&summary);
+            f.text(c, x, r.y + 8, &summary, ink);
+            self.hits.push((r, Click::Run(Cmd::Pick(i))));
+        }
+        if !people.list.is_empty() {
+            let buttons =
+                [("profile.new", Cmd::NewProfile), ("profile.rename", Cmd::RenameProfile), ("profile.delete", Cmd::DeleteProfile)];
+            for (i, (key, cmd)) in buttons.into_iter().enumerate() {
+                let r = Rect::new(100 + i as i32 * 150, 350, 140, 28);
+                self.button(c, r, TEXT.t(key), false, Click::Run(cmd));
+            }
+            centered(c, &mut self.fonts, whole, 394, TEXT.t("profile.hint"), DARK);
+        }
+        if chooser.entry.is_none() && !chooser.deleting {
+            return;
+        }
+        // The box covers the list, and nothing behind it can be clicked.
+        self.hits.clear();
+        let r = Rect::new(100, 140, 440, 130);
+        c.fill(r, FACE);
+        c.raised(r);
+        if let Some(e) = &chooser.entry {
+            let label = if e.rename.is_some() { "profile.rename_ask" } else { "profile.name_ask" };
+            centered(c, &mut self.fonts, r, r.y + 14, TEXT.t(label), DARK);
+            let field = Rect::new(r.x + 100, r.y + 40, 240, 30);
+            c.field(field, LIGHT);
+            self.mono.text(c, field.x + 8, field.y + 4, 18, &format!("{}_", e.text), DARK);
+            // With no profile yet there is nothing to cancel back to.
+            let keys = if people.list.is_empty() { "profile.first" } else { "profile.enter" };
+            centered(c, &mut self.fonts, r, r.y + 82, TEXT.t(keys), DARK);
+            centered(c, &mut self.fonts, r, r.y + 104, e.error, BERRY);
+        } else if let Some(who) = people.list.get(chooser.selected) {
+            let ask = fill(TEXT.t("profile.delete_ask"), &[&who.name]);
+            centered(c, &mut self.fonts, r, r.y + 40, &ask, BERRY);
+            centered(c, &mut self.fonts, r, r.y + 76, TEXT.t("profile.delete_keys"), DARK);
+        }
+    }
+
+    /// Everyone side by side: totals first, then the stars of each lesson.
+    fn compare(&mut self, c: &mut Canvas, p: &Progress, people: &People) {
+        const COLUMNS: [(i32, &str); 6] = [
+            (8, "game.name"),
+            (132, "compare.stars"),
+            (214, "compare.lessons"),
+            (322, "compare.test"),
+            (422, "stat.acc"),
+            (510, "compare.game"),
+        ];
+        const MARK: u32 = 0xfff0b0;
+        let f = &mut self.fonts;
+        f.text(c, 16, 58, TEXT.t("compare.title"), DARK);
+        let table = Rect::new(8, 80, W - 16, 174);
+        c.field(table, LIGHT);
+        for (x, key) in COLUMNS {
+            f.text(c, table.x + x, table.y + 6, TEXT.t(key), SHADOW);
+        }
+        for (i, who) in people.list.iter().enumerate() {
+            let y = table.y + 26 + i as i32 * 18;
+            if i == people.user {
+                c.fill(Rect::new(table.x + 2, y - 1, table.w - 4, 18), MARK);
+            }
+            let q = &who.progress;
+            let stars: u32 = q.stars.iter().map(|&s| u32::from(s)).sum();
+            let passed = q.stars.iter().filter(|&&s| s >= 2).count();
+            let test = q.history.iter().filter(|r| matches!(r.mode, Mode::Test(_))).map(|r| r.wpm).reduce(f32::max);
+            let recent = q.history.len().min(10);
+            let accuracy = q.history.iter().rev().take(10).map(|r| r.accuracy).sum::<f32>() / recent as f32;
+            let none = || "-".to_string();
+            let cells = [
+                f.fit(&who.name, 118),
+                stars.to_string(),
+                format!("{passed}/{}", LESSONS.len()),
+                test.map_or_else(none, |w| format!("{w:.0} {}", TEXT.t("stat.wpm"))),
+                if recent > 0 { format!("{accuracy:.0}%") } else { none() },
+                q.top(p.lang).next().map_or_else(none, |r| r.score.to_string()),
+            ];
+            for ((x, _), text) in COLUMNS.iter().zip(cells) {
+                f.text(c, table.x + x, y + 1, &text, DARK);
+            }
+        }
+        f.text(c, 16, 258, TEXT.t("compare.each"), DARK);
+        let left = |lesson: usize| 130 + lesson as i32 * 25;
+        for lesson in 0..LESSONS.len() {
+            centered(c, f, Rect::new(left(lesson), 0, 23, 0), 273, &(lesson + 1).to_string(), SHADOW);
+        }
+        for (i, who) in people.list.iter().enumerate() {
+            let y = 290 + i as i32 * 16;
+            let name = f.fit(&who.name, 116);
+            f.text(c, 10, y, &name, if i == people.user { HILITE } else { DARK });
+            for (lesson, &n) in who.progress.stars.iter().enumerate() {
+                // More stars, deeper colour; the number says how many.
+                let face = [LIGHT, 0xf7dfa0, 0xf0d070, 0xc3e8b0, 0x98d888, 0x70c868][usize::from(n.min(5))];
+                let r = Rect::new(left(lesson), y, 23, 15);
+                c.fill(r, face);
+                if n > 0 {
+                    centered(c, f, r, y, &n.to_string(), DARK);
+                }
+            }
         }
     }
 

@@ -3,6 +3,7 @@
 mod core;
 mod font;
 mod game;
+mod profiles;
 mod ruztpi;
 mod view;
 mod words;
@@ -10,13 +11,14 @@ mod x;
 
 use crate::core::{lesson_text, test_text, Lang, Mode, Progress, Rng, Score, Session, LESSONS};
 use crate::game::{Game, Phase, NAME_MAX, STEP};
+use crate::profiles::{NameError, Store};
 use ruztpi_text::{fill, Catalog};
 use ruztpi_ui::draw::{Canvas, Fonts, Rect};
 use ruztpi_ui::{Chrome, Hit, Layout, State};
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
-use view::{Click, Finished, Screen, Tab, View, H, W};
+use view::{Chooser, Click, Entry, Finished, People, Screen, Tab, View, H, W};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{ConnectionExt as _, KeyButMask, KeyPressEvent, Mapping};
 use x11rb::protocol::Event;
@@ -45,6 +47,12 @@ pub enum Cmd {
     Target(u32),
     Reset,
     About,
+    Profiles,
+    Pick(usize),
+    NewProfile,
+    RenameProfile,
+    DeleteProfile,
+    Compare(bool),
 }
 
 const fn item(cmd: Cmd, id: &'static str, en: &'static str, key: &'static str) -> ruztpi_ui::Item<Cmd> {
@@ -65,6 +73,7 @@ static LAYOUT: Layout<Cmd> = Layout {
                 item(Cmd::Game, "Per&mainan", "&Game", "F8"),
                 item(Cmd::Progress, "P&rogres", "P&rogress", "F6"),
                 None,
+                item(Cmd::Profiles, "&Ganti profil", "S&witch profile", "F9"),
                 item(Cmd::Restart, "&Ulangi", "&Restart", "Tab"),
                 item(Cmd::Quit, "&Keluar", "&Quit", "Ctrl+Q"),
             ],
@@ -102,6 +111,10 @@ struct Flags<'a> {
 
 impl State<Cmd> for Flags<'_> {
     fn enabled(&self, c: Cmd) -> bool {
+        // Until someone is chosen there is nothing to practise or to set.
+        if matches!(self.screen, Screen::Profiles(_)) && !matches!(c, Cmd::Quit | Cmd::About) {
+            return false;
+        }
         match c {
             Cmd::Restart => matches!(self.screen, Screen::Typing(_) | Screen::Result(_) | Screen::Game(_)),
             _ => true,
@@ -124,13 +137,24 @@ impl State<Cmd> for Flags<'_> {
     }
 }
 
-fn data_file() -> Option<PathBuf> {
+fn data_dir() -> Option<PathBuf> {
     let var = |k| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
     let dir = var("XDG_DATA_HOME").or_else(|| Some(var("HOME")?.join(".local/share")))?;
-    Some(dir.join("rtype/progress.txt"))
+    Some(dir.join("rtype"))
+}
+
+fn system_lang() -> Lang {
+    if ruztpi_text::lang() == "en" {
+        Lang::En
+    } else {
+        Lang::Id
+    }
 }
 
 struct App {
+    store: Store,
+    /// The chosen profile, and the working copy of its progress.
+    user: usize,
     progress: Progress,
     screen: Screen,
     tab: Tab,
@@ -148,10 +172,12 @@ struct App {
 
 impl App {
     fn new(mut view: View, seed: u64) -> Self {
-        let system = if ruztpi_text::lang() == "en" { Lang::En } else { Lang::Id };
-        let saved = data_file().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
-        App {
-            progress: Progress::load_text(&saved, system),
+        let store = Store::load(data_dir(), system_lang());
+        let user = store.last();
+        let mut app = App {
+            user,
+            progress: Progress::new(system_lang()),
+            store,
             screen: Screen::Lessons { selected: 0 },
             tab: Tab::Lessons,
             rng: Rng(seed | 1),
@@ -162,7 +188,67 @@ impl App {
             confirm_reset: false,
             stepped: 0,
             quit: false,
+        };
+        // Every start asks who is at the keyboard.
+        app.choose();
+        app
+    }
+
+    fn choose(&mut self) {
+        let empty = self.store.list.is_empty();
+        let entry = empty.then(Entry::default);
+        let selected = if empty { 0 } else { self.user.min(self.store.list.len() - 1) };
+        self.screen = Screen::Profiles(Chooser { selected, entry, deleting: false });
+    }
+
+    fn pick(&mut self, at: usize) {
+        let Some(p) = self.store.list.get(at) else { return };
+        self.progress = p.progress.clone();
+        self.user = at;
+        self.store.set_last(at);
+        self.lessons();
+    }
+
+    /// Takes the name that was typed, for a new profile or an old one.
+    fn name_entered(&mut self) {
+        let Screen::Profiles(c) = &mut self.screen else { return };
+        let Some(e) = &mut c.entry else { return };
+        let result = match e.rename {
+            Some(at) => self.store.rename(at, &e.text).map(|()| None),
+            None => self.store.add(&e.text, system_lang()).map(Some),
+        };
+        match result {
+            Ok(Some(at)) => self.pick(at),
+            Ok(None) => {
+                c.entry = None;
+                // The working copy carries the new name in its records.
+                if let Some(p) = self.store.list.get(self.user) {
+                    self.progress = p.progress.clone();
+                }
+            }
+            Err(error) => {
+                e.error = TEXT.t(match error {
+                    NameError::Empty => "profile.empty",
+                    NameError::Taken => "profile.taken",
+                    NameError::Full => "profile.full",
+                });
+            }
         }
+    }
+
+    fn delete_selected(&mut self) {
+        let Screen::Profiles(c) = &mut self.screen else { return };
+        let at = c.selected;
+        c.deleting = false;
+        if let Err(e) = self.store.remove(at) {
+            self.notice = fill(TEXT.t("save.error"), &[&e.to_string()]);
+            return;
+        }
+        if self.user > at {
+            self.user -= 1;
+        }
+        self.user = self.user.min(self.store.list.len().saturating_sub(1));
+        self.choose();
     }
 
     fn now(&self) -> u64 {
@@ -170,14 +256,9 @@ impl App {
     }
 
     fn save(&mut self) {
-        let Some(path) = data_file() else { return };
-        let tmp = path.with_extension("tmp");
-        let done = path
-            .parent()
-            .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| std::fs::write(&tmp, self.progress.save_text()))
-            .and_then(|()| std::fs::rename(&tmp, &path));
-        if let Err(e) = done {
+        let Some(p) = self.store.list.get_mut(self.user) else { return };
+        p.progress = self.progress.clone();
+        if let Err(e) = self.store.save(self.user) {
             self.notice = fill(TEXT.t("save.error"), &[&e.to_string()]);
         }
     }
@@ -214,33 +295,20 @@ impl App {
         }
         // A stalled machine slows the game down; it never jumps ahead.
         self.stepped = now;
-        if g.step(&mut self.rng) && self.progress.qualifies(g.lang, g.score) {
-            g.phase = Phase::Naming;
-            g.name = self.progress.records.iter().max_by_key(|r| r.when).map(|r| r.name.clone()).unwrap_or_default();
-        }
-    }
-
-    /// Enters the finished game in the record table.
-    fn keep_record(&mut self) {
-        let when = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        let Screen::Game(g) = &mut self.screen else { return };
-        if g.phase != Phase::Naming {
+        if !g.step(&mut self.rng) || !self.progress.qualifies(g.lang, g.score) {
             return;
         }
-        let name = match g.name.trim() {
-            "" => TEXT.t("game.noname"),
-            n => n,
-        };
+        let Some(who) = self.store.list.get(self.user) else { return };
+        g.best = self.store.records(g.lang).first().is_none_or(|r| g.score > r.score);
         self.progress.record(Score {
             lang: g.lang,
             score: g.score,
             level: g.level(),
             wpm: g.wpm(),
             accuracy: g.accuracy(),
-            when,
-            name: name.to_string(),
+            when: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()),
+            name: who.name.clone(),
         });
-        g.phase = Phase::Over;
         self.save();
     }
 
@@ -269,11 +337,34 @@ impl App {
     }
 
     fn run(&mut self, cmd: Cmd) {
-        // Leaving the name entry by any road still keeps the score.
-        if matches!(cmd, Cmd::Lessons | Cmd::Adaptive | Cmd::Test(_) | Cmd::Progress | Cmd::Game | Cmd::Play | Cmd::Restart | Cmd::Back | Cmd::Quit | Cmd::Words(_)) {
-            self.keep_record();
+        if let Screen::Profiles(_) = self.screen {
+            let flags = Flags { progress: &self.progress, screen: &self.screen };
+            let own = matches!(cmd, Cmd::Pick(_) | Cmd::NewProfile | Cmd::RenameProfile | Cmd::DeleteProfile);
+            if !own && !flags.enabled(cmd) {
+                return;
+            }
         }
         match cmd {
+            Cmd::Profiles => self.choose(),
+            Cmd::Pick(at) => self.pick(at),
+            Cmd::NewProfile | Cmd::RenameProfile | Cmd::DeleteProfile => {
+                let Screen::Profiles(c) = &mut self.screen else { return };
+                let Some(p) = self.store.list.get(c.selected) else {
+                    c.entry = Some(Entry::default());
+                    return;
+                };
+                match cmd {
+                    Cmd::NewProfile if self.store.list.len() >= profiles::MAX => {
+                        self.notice = TEXT.t("profile.full").into();
+                    }
+                    Cmd::NewProfile => c.entry = Some(Entry::default()),
+                    Cmd::RenameProfile => {
+                        c.entry = Some(Entry { rename: Some(c.selected), text: p.name.clone(), error: "" });
+                    }
+                    _ => c.deleting = true,
+                }
+            }
+            Cmd::Compare(compare) => self.screen = Screen::Progress { compare },
             Cmd::Game => {
                 self.tab = Tab::Game;
                 self.screen = Screen::GameMenu;
@@ -294,7 +385,7 @@ impl App {
             }
             Cmd::Progress => {
                 self.tab = Tab::Progress;
-                self.screen = Screen::Progress;
+                self.screen = Screen::Progress { compare: false };
             }
             Cmd::Restart => {
                 if matches!(self.screen, Screen::Game(_)) {
@@ -341,6 +432,7 @@ impl App {
     /// Runs a command chosen from a menu, where a test length starts the test at once.
     fn menu(&mut self, cmd: Cmd) {
         match cmd {
+            _ if matches!(self.screen, Screen::Profiles(_)) => self.run(cmd),
             Cmd::Test(s) => self.begin(Mode::Test(s)),
             _ => self.run(cmd),
         }
@@ -350,7 +442,7 @@ impl App {
         if !matches!(&self.screen, Screen::Typing(s) if s.ended.is_some()) {
             return;
         }
-        let Screen::Typing(session) = std::mem::replace(&mut self.screen, Screen::Progress) else { return };
+        let Screen::Typing(session) = std::mem::replace(&mut self.screen, Screen::Progress { compare: false }) else { return };
         let when = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let stars = self.progress.finish(&session, when);
         self.screen = Screen::Result(Finished { session, stars });
@@ -384,6 +476,7 @@ impl App {
             0xffc2 => return self.run(Cmd::Test(60)),
             0xffc3 => return self.run(Cmd::Progress),
             0xffc5 => return self.run(Cmd::Game),
+            0xffc6 => return self.run(Cmd::Profiles),
             0xffc4 => {
                 let other = if self.progress.lang == Lang::Id { Lang::En } else { Lang::Id };
                 return self.run(Cmd::Words(other));
@@ -393,6 +486,9 @@ impl App {
         }
         if ctrl || alt {
             return;
+        }
+        if matches!(self.screen, Screen::Profiles(_)) {
+            return self.chooser_key(sym);
         }
         let now = self.now();
         match &mut self.screen {
@@ -457,17 +553,49 @@ impl App {
                 (Phase::Paused, 0xff0d) => self.run(Cmd::Resume),
                 (Phase::Paused | Phase::Over, 0xff1b) => self.back(),
                 (Phase::Over, 0xff0d) => self.play(),
-                (Phase::Naming, 0xff0d | 0xff1b) => self.keep_record(),
-                (Phase::Naming, 0xff08) => {
-                    g.name.pop();
-                }
-                (Phase::Naming, 0x20..=0x7e) if g.name.len() < NAME_MAX => g.name.push(sym as u8 as char),
                 _ => {}
             },
-            Screen::Progress => {
-                if matches!(sym, 0xff09 | 0xff1b) {
-                    self.lessons();
+            Screen::Progress { compare } => match sym {
+                0xff51 | 0xff53 => *compare = !*compare,
+                0xff09 | 0xff1b => self.lessons(),
+                _ => {}
+            },
+            Screen::Profiles(_) => {}
+        }
+    }
+
+    fn chooser_key(&mut self, sym: u32) {
+        let count = self.store.list.len();
+        let Screen::Profiles(c) = &mut self.screen else { return };
+        if let Some(e) = &mut c.entry {
+            match sym {
+                0xff0d => self.name_entered(),
+                // The first profile has to be made before there is anything to go back to.
+                0xff1b if count > 0 => c.entry = None,
+                0xff08 => {
+                    e.text.pop();
                 }
+                0x20..=0x7e if e.text.len() < NAME_MAX => e.text.push(sym as u8 as char),
+                _ => {}
+            }
+        } else if c.deleting {
+            if sym == 0x79 || sym == 0x59 {
+                self.delete_selected();
+            } else {
+                c.deleting = false;
+            }
+        } else {
+            match sym {
+                0xff52 => c.selected = (c.selected + count - 1) % count.max(1),
+                0xff54 => c.selected = (c.selected + 1) % count.max(1),
+                0xff0d | 0x20 => {
+                    let at = c.selected;
+                    self.pick(at);
+                }
+                0x6e | 0x4e => self.run(Cmd::NewProfile),
+                0x72 | 0x52 => self.run(Cmd::RenameProfile),
+                0xffff => self.run(Cmd::DeleteProfile),
+                _ => {}
             }
         }
     }
@@ -479,17 +607,25 @@ impl App {
                 self.begin(Mode::Test(s))
             }
             Some(Click::Run(cmd)) => self.run(cmd),
+            None if y >= H - ruztpi_ui::STATUS_H && x < W / 2 => self.run(Cmd::Profiles),
             None => {}
         }
     }
 
     fn draw(&mut self, c: &mut Canvas) {
         let now = self.now();
-        self.view.draw(c, &self.screen, self.tab, &self.progress, now, &self.notice);
+        let people = People { list: &self.store.list, user: self.user };
+        self.view.draw(c, &self.screen, self.tab, &self.progress, &people, now, &self.notice);
         let hint = match self.screen {
             Screen::Typing(_) | Screen::Result(_) => TEXT.t("status.stop"),
             Screen::Game(_) => TEXT.t("status.game"),
             _ => "",
+        };
+        let who = match self.store.list.get(self.user) {
+            Some(p) if hint.is_empty() && !matches!(self.screen, Screen::Profiles(_)) => {
+                fill(TEXT.t("status.profile"), &[&p.name])
+            }
+            _ => hint.to_string(),
         };
         let target = fill(TEXT.t("status.target"), &[&self.progress.target.to_string()]);
         let words = match self.progress.lang {
@@ -498,7 +634,7 @@ impl App {
         };
         let words = if ruztpi_text::lang() == "en" { words.replace("Latihan", "Practice") } else { words.to_string() };
         let flags = Flags { progress: &self.progress, screen: &self.screen };
-        self.chrome.draw(c, &mut self.view.fonts, &flags, &[hint, &words, &target]);
+        self.chrome.draw(c, &mut self.view.fonts, &flags, &[&who, &words, &target]);
     }
 }
 
@@ -661,8 +797,6 @@ fn run() -> Res<()> {
         }
         app.advance();
     }
-    // Closing the window while naming a record still keeps it.
-    app.keep_record();
     Ok(())
 }
 
